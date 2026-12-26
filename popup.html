@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Form Autofill</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="dot"></div>
+      <div>
+        <h1>Job Form Autofill</h1>
+        <p class="sub">Fills forms locally. Never auto-submits.</p>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="fill">Autofill</button>
+    <button class="tab" data-tab="cl">Cover Letter</button>
+    <button class="tab" data-tab="copy">Quick Copy</button>
+    <button class="tab" data-tab="profile">Profile</button>
+  </nav>
+
+  <main>
+    <section id="tab-fill" class="panel active">
+      <div id="empty-profile-banner" class="status-box err-box hidden">
+        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
+      </div>
+
+      <div class="actions">
+        <button id="btn-fill" class="btn primary">Fill Form Now</button>
+        <button id="btn-next" class="btn secondary">Jump to Missing</button>
+        <button id="btn-clear" class="btn ghost">Clear</button>
+      </div>
+
+      <div id="status-box" class="status-box hidden"></div>
+
+      <div id="summary-grid" class="summary-grid hidden">
+        <div class="stat ok">
+          <span id="cnt-filled">0</span>
+          <label>Filled</label>
+        </div>
+        <div class="stat warn">
+          <span id="cnt-missing">0</span>
+          <label>Missing</label>
+        </div>
+        <div class="stat info">
+          <span id="cnt-files">0</span>
+          <label>CV Upload</label>
+        </div>
+      </div>
+
+      <div id="report-files" class="report-block hidden">
+        <h3>Upload CV manually (highlighted blue)</h3>
+        <ul id="list-files"></ul>
+      </div>
+
+      <div id="report-missing" class="report-block hidden">
+        <h3>Review missing required fields (amber)</h3>
+        <ul id="list-missing"></ul>
+      </div>
+
+      <div id="report-filled" class="report-block hidden">
+        <h3>Filled fields (green)</h3>
+        <ul id="list-filled"></ul>
+      </div>
+
+      <p class="tip">Tip: Works inside HubSpot / ATS iframes too. Always review highlighted fields, attach your CV PDF, and click Submit yourself.</p>
+    </section>
+
+    <section id="tab-cl" class="panel">
+      <div id="empty-profile-banner" class="status-box err-box hidden">
+        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
+      </div>
+
+      <div class="actions">
+        <button id="btn-cl-detect" class="btn secondary" type="button">Auto-detect Page</button>
+        <button id="btn-cl-gen" class="btn primary" type="button">Generate Letter</button>
+      </div>
+
+      <div class="cl-grid">
+        <div class="profile-row">
+          <label>Company Name</label>
+          <input id="cl-company" type="text" placeholder="e.g., Straits Partners LLP" />
+        </div>
+        <div class="profile-row">
+          <label>Role Title</label>
+          <input id="cl-role" type="text" placeholder="e.g., Python Developer" />
+        </div>
+      </div>
+      <div class="cl-grid">
+        <div class="profile-row">
+          <label>Recipient (optional)</label>
+          <input id="cl-recipient" type="text" placeholder="Hiring Team" />
+        </div>
+        <div class="profile-row">
+          <label>Company Location (optional)</label>
+          <input id="cl-location" type="text" placeholder="e.g., Kolkata, West Bengal, India" />
+        </div>
+      </div>
+      <div class="profile-row">
+        <label>Track</label>
+        <select id="cl-track">
+          <option value="auto">Auto-detect from Role &amp; JD</option>
+          <option value="it">IT / Software / Full-Stack</option>
+          <option value="ai">AI / ML / Data / Python</option>
+          <option value="hr">HR Operations</option>
+        </select>
+      </div>
+      <div class="profile-row">
+        <label>Job Description / Keywords (optional)</label>
+        <textarea id="cl-jd" placeholder="Paste key JD requirements to tailor bullets automatically..."></textarea>
+      </div>
+
+      <div id="cl-status" class="status-box hidden"></div>
+
+      <div id="cl-output-wrap" class="hidden">
+        <div class="profile-row">
+          <label>Tailored Cover Letter (zero em/en dashes, verified CV facts)</label>
+          <textarea id="cl-output" class="cl-output"></textarea>
+        </div>
+        <div id="empty-profile-banner" class="status-box err-box hidden">
+        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
+      </div>
+
+      <div class="actions">
+          <button id="btn-cl-copy" class="btn secondary" type="button">Copy</button>
+          <button id="btn-cl-insert" class="btn primary" type="button">Insert in Form</button>
+          <button id="btn-cl-pdf" class="btn ghost" type="button">Save PDF</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-copy" class="panel">
+      <p class="tip">Click any field to copy straight to clipboard:</p>
+      <div id="copy-list" class="copy-list"></div>
+    </section>
+
+    <section id="tab-profile" class="panel">
+      <div class="upload-card">
+        <h3>Upload Your CV (Auto-Extract)</h3>
+        <p class="tip">Works 100% offline in Chrome. Supports <strong>PDF</strong>, <strong>DOCX</strong>, <strong>TXT</strong>, or <strong>MD</strong>.</p>
+        <label class="upload-btn" for="cv-file-input">Choose CV File to Extract</label>
+        <input id="cv-file-input" type="file" accept=".pdf,.docx,.txt,.md" hidden />
+        <div id="cv-upload-status" class="status-box hidden"></div>
+        <details class="paste-cv-wrap">
+          <summary>Or paste CV text manually</summary>
+          <textarea id="cv-paste-text" placeholder="Paste your resume text here if your PDF is a scanned image..."></textarea>
+          <button id="btn-parse-paste" class="btn secondary" type="button" style="width:100%;margin-top:5px;">Extract from Pasted Text</button>
+        </details>
+      </div>
+
+      <p class="tip">Saved locally in Chrome (<code>chrome.storage.local</code>). Never sent anywhere. Leave blank anything you do not want auto-filled.</p>
+      <form id="profile-form"></form>
+
+      <div class="custom-section">
+        <h3>Custom Fields (match any extra form question)</h3>
+        <p class="tip">Example: Label <code>languages</code> -> Value <code>English, Hindi, Bengali</code></p>
+        <div id="custom-fields-list"></div>
+        <div class="custom-add-row">
+          <input id="custom-new-label" type="text" placeholder="Field label / keyword" />
+          <input id="custom-new-value" type="text" placeholder="Value to fill" />
+          <button id="btn-add-custom" class="btn secondary" type="button">+ Add</button>
+        </div>
+      </div>
+
+      <div id="empty-profile-banner" class="status-box err-box hidden">
+        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
+      </div>
+
+      <div class="actions">
+        <button id="btn-save-profile" class="btn primary" type="button">Save Profile</button>
+        <button id="btn-reset-profile" class="btn ghost" type="button">Reset Defaults</button>
+      </div>
+      <div id="profile-saved" class="status-box ok-box hidden">Profile saved.</div>
+    </section>
+  </main>
+
+  <script src="profile.js"></script>
+  <script src="cv_parser.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
