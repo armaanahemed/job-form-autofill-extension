@@ -365,6 +365,11 @@ function showCvStatus(text, isError = false) {
   box.className = `status-box ${isError ? "err-box" : "ok-box"}`;
 }
 
+const PRESERVED_USER_KEYS = new Set([
+  "notice_period", "notice_period_text", "willing_to_relocate", "employment_type",
+  "source", "current_ctc", "expected_ctc", "languages_known", "open_to_travel", "gender",
+]);
+
 async function applyParsedCv(rawText, sourceLabel) {
   const parser = window.JOB_AUTOFILL_CV_PARSER;
   if (!parser) throw new Error("CV parser not loaded.");
@@ -374,13 +379,13 @@ async function applyParsedCv(rawText, sourceLabel) {
     showCvStatus("Could not recognize standard CV fields. Try editing fields manually or pasting cleaner text.", true);
     return;
   }
-  const merged = {
-    ...DEFAULT_PROFILE,
-    ...activeProfile,
-    ...extracted,
-    // Keep user custom fields intact
-    custom_fields: Array.isArray(activeProfile.custom_fields) ? activeProfile.custom_fields : [],
-  };
+  const merged = { ...DEFAULT_PROFILE };
+  for (const key of PRESERVED_USER_KEYS) {
+    if (String(activeProfile[key] || "").trim() !== "") merged[key] = activeProfile[key];
+  }
+  Object.assign(merged, extracted);
+  // Keep user custom fields intact
+  merged.custom_fields = Array.isArray(activeProfile.custom_fields) ? activeProfile.custom_fields : [];
   await chrome.storage.local.set({ jafProfile: merged });
   activeProfile = merged;
   updateEmptyBanner();
