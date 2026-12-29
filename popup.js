@@ -473,10 +473,11 @@ function formatIsoToday() {
 }
 
 const KNOWN_SKILLS_CATALOG = [
-  "Django", "Flask", "FastAPI", "OpenCV", "Bootstrap", "PostgreSQL", "MySQL", "MongoDB",
+  "Django", "Flask", "FastAPI", "OpenCV", "Bootstrap", "PostgreSQL", "MySQL", "MongoDB", "SQLite",
   "SQL", "React.js", "Next.js", "Angular", "Vue.js", "Node.js", "Express.js", "TypeScript",
   "JavaScript", "Python", "Java", "C++", "C#", "PHP", "Spring Boot", "AWS", "Azure", "GCP",
   "Docker", "Kubernetes", "Redis", "GraphQL", "REST API", "TensorFlow", "PyTorch", "RAG", "LLM",
+  "UiPath", "Power Automate", "Automation Anywhere", "Blue Prism", "Playwright", "Selenium", "Robot Framework",
   "Deluge", "Zoho Books", "Zoho ERP", "Zoho CRM", "Zoho Creator", "Zoho Analytics", "Zoho Desk",
   "Zoho Recruit", "Salesforce", "SAP Fieldglass", "Beeline", "Workday", "Keka", "Darwinbox",
   "Power BI", "Tableau", "Excel", "Payroll", "PF/ESIC", "HTML5", "CSS3", "Git", "GitHub", "Solidity",
@@ -502,6 +503,35 @@ function detectGapsAndMatches(role, jd, cvBlob) {
   return { matched: matched.slice(0, 8), gaps: gaps.slice(0, 6) };
 }
 
+function truncateAtSentenceOrWord(text, maxLen) {
+  const s = sanitizeDashes(text).replace(/\s+/g, " ").trim();
+  if (s.length <= maxLen) return s;
+  const slice = s.slice(0, maxLen);
+  const lastPeriod = slice.lastIndexOf(". ");
+  if (lastPeriod >= maxLen * 0.45) return slice.slice(0, lastPeriod + 1).trim();
+  // Prefer finishing the current sentence up to +140 chars if close
+  const nextPeriod = s.indexOf(". ", maxLen);
+  if (nextPeriod !== -1 && nextPeriod <= maxLen + 140) return s.slice(0, nextPeriod + 1).trim();
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= maxLen * 0.55 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[\s,;:\-|]+$/, "").trim()}.`;
+}
+
+function summarizeSkillsList(raw, maxItems = 9) {
+  if (!raw) return "";
+  const seen = new Set();
+  const items = [];
+  for (const part of String(raw).split(",")) {
+    const clean = sanitizeDashes(part).replace(/[.,]\s*$/, "").trim();
+    const key = clean.toLowerCase();
+    if (clean && !seen.has(key)) {
+      seen.add(key);
+      items.push(clean);
+    }
+  }
+  return items.slice(0, maxItems).join(", ");
+}
+
 function buildTailoredCoverLetterData({ company, role, recipient, companyLocation, track, jd, profile }) {
   const safeCompany = sanitizeDashes(company);
   const safeRole = sanitizeDashes(role);
@@ -522,33 +552,31 @@ function buildTailoredCoverLetterData({ company, role, recipient, companyLocatio
 
   // Paragraph 1: Opening
   const eduPhrase = profile.degree
-    ? `I hold/am completing ${sanitizeDashes(profile.degree)}${profile.cgpa && !profile.degree.includes(profile.cgpa) ? ` (CGPA: ${profile.cgpa})` : ""}.`
+    ? `I am currently pursuing/hold ${sanitizeDashes(profile.degree)}${profile.university ? ` at ${sanitizeDashes(profile.university)}` : ""}${profile.cgpa && !profile.degree.includes(profile.cgpa) ? ` (CGPA: ${profile.cgpa}${profile.graduation_year ? `, ${profile.graduation_year}` : ""})` : ""}.`
     : "";
   const trackLabel = resolvedTrack === "hr"
     ? "HR operations, structured workflows, and stakeholder coordination"
     : resolvedTrack === "ai"
-      ? "Python, data/AI projects, and software fundamentals"
+      ? "Python, automation/AI projects, and software fundamentals"
       : "software development, databases, and collaborative engineering";
-  const locClause = safeCompLoc ? ` in ${safeCompLoc}` : "";
+  const locClause = safeCompLoc ? ` in ${safeCompLoc.split(",")[0].trim()}` : "";
   const p1 = `I am writing to apply for the ${safeRole} position at ${safeCompany}${locClause}. ${eduPhrase ? `${eduPhrase} ` : ""}I am excited to bring my background in ${trackLabel} to your team.`.replace(/\s+/g, " ").trim();
 
-  // Paragraph 2: Evidence pulled dynamically from uploaded CV
+  // Paragraph 2: Evidence pulled cleanly from uploaded CV (no mid-word cuts)
   const p2Parts = [];
   if (profile.experience_summary) {
-    const expClean = sanitizeDashes(profile.experience_summary).slice(0, 420);
-    p2Parts.push(expClean.endsWith(".") ? expClean : `${expClean}.`);
+    p2Parts.push(truncateAtSentenceOrWord(profile.experience_summary, 420));
   } else if (profile.current_title && profile.current_company) {
     p2Parts.push(`In my role as ${profile.current_title} at ${profile.current_company}, I built strong hands-on execution and communication habits.`);
   }
   const projText = [profile.research_projects, profile.technical_projects].filter(Boolean).join(" ");
   if (projText) {
-    const prClean = sanitizeDashes(projText).slice(0, 420);
-    p2Parts.push(prClean.endsWith(".") ? prClean : `${prClean}.`);
+    p2Parts.push(truncateAtSentenceOrWord(projText, 420));
   }
   if (!p2Parts.length && profile.short_bio) {
-    p2Parts.push(sanitizeDashes(profile.short_bio));
+    p2Parts.push(truncateAtSentenceOrWord(profile.short_bio, 420));
   }
-  const p2 = p2Parts.join(" ").trim() || `My hands-on skills across ${profile.primary_skills || profile.all_skills || "my core domain"} align closely with the responsibilities outlined for this role.`;
+  const p2 = p2Parts.join(" ").trim() || `My hands-on skills across ${summarizeSkillsList(profile.primary_skills || profile.all_skills, 7) || "my core domain"} align closely with the responsibilities outlined for this role.`;
 
   // Paragraph 3: Honest gap transparency paragraph (matching both example PDFs!)
   let p3 = "";
@@ -558,7 +586,7 @@ function buildTailoredCoverLetterData({ company, role, recipient, companyLocatio
       : `${gaps.slice(0, -1).join(", ")}, or ${gaps[gaps.length - 1]}`;
     const foundation = matched.length > 0
       ? matched.join(", ")
-      : (profile.primary_skills || "my core technical and analytical");
+      : (summarizeSkillsList(profile.primary_skills, 5) || "my core technical and analytical");
     p3 = `To be transparent, I have not yet worked hands-on with ${gapList}. However, my foundation in ${foundation} gives me a solid base to pick up those areas quickly.`;
   }
 
@@ -568,21 +596,37 @@ function buildTailoredCoverLetterData({ company, role, recipient, companyLocatio
     : "";
   const p4 = `${noticePhrase}Thank you for considering my application, and I would welcome the opportunity to discuss how I can contribute to your team.`;
 
-  // 3 concise summary bullets matching exact example style
+  // 3 concise, non-repetitive summary bullets matching exact example PDF style
+  const progDbRaw = [profile.languages_programming, profile.databases].filter(Boolean).join(", ");
+  const webRaw = profile.web_skills || "";
+  const toolsRaw = profile.tools_platforms || "";
   const bullets = [];
   if (resolvedTrack === "hr") {
-    if (profile.hr_platforms) bullets.push({ label: "HR & Operations Platforms", text: sanitizeDashes(profile.hr_platforms) });
-    if (profile.all_skills || profile.primary_skills) bullets.push({ label: "Technical & Data Skills", text: sanitizeDashes(profile.all_skills || profile.primary_skills) });
+    if (profile.hr_platforms) bullets.push({ label: "HR & Operations Platforms", text: summarizeSkillsList(profile.hr_platforms, 8) });
+    if (progDbRaw || webRaw || profile.primary_skills) {
+      bullets.push({ label: "Technical & Data Skills", text: summarizeSkillsList(progDbRaw || webRaw || profile.primary_skills, 8) });
+    }
     bullets.push({ label: "Education & Experience", text: sanitizeDashes([profile.current_title && profile.current_company ? `${profile.current_title} at ${profile.current_company}` : "", profile.degree].filter(Boolean).join("; ") || "See attached CV") });
   } else if (resolvedTrack === "ai") {
-    if (profile.research_projects) bullets.push({ label: "AI & Research Work", text: sanitizeDashes(profile.research_projects).slice(0, 150) });
-    if (profile.all_skills || profile.primary_skills) bullets.push({ label: "Programming & Databases", text: sanitizeDashes(profile.all_skills || profile.primary_skills) });
-    bullets.push({ label: "Tools & Academics", text: sanitizeDashes([profile.tools_platforms, profile.degree].filter(Boolean).join("; ") || "See attached CV") });
+    if (progDbRaw || profile.primary_skills) {
+      bullets.push({ label: "Programming & Databases", text: summarizeSkillsList(progDbRaw || profile.primary_skills, 10) });
+    }
+    if (profile.research_focus || profile.research_projects) {
+      bullets.push({ label: "AI, IDP & Research Focus", text: summarizeSkillsList(profile.research_focus, 8) || truncateAtSentenceOrWord(profile.research_projects, 120) });
+    }
+    if (toolsRaw || profile.degree) {
+      bullets.push({ label: "Automation Tools & Academics", text: sanitizeDashes([toolsRaw ? summarizeSkillsList(toolsRaw, 6) : "", profile.degree].filter(Boolean).join("; ")) });
+    }
   } else {
-    if (profile.all_skills || profile.primary_skills) bullets.push({ label: "Programming & Databases", text: sanitizeDashes(profile.all_skills || profile.primary_skills) });
-    if (profile.hr_platforms) bullets.push({ label: "Operations & Tools", text: sanitizeDashes([profile.hr_platforms, profile.tools_platforms].filter(Boolean).join(", ")) });
-    else if (profile.tools_platforms) bullets.push({ label: "Tools & Platforms", text: sanitizeDashes(profile.tools_platforms) });
-    bullets.push({ label: "Project & Academic Base", text: sanitizeDashes([profile.experience_1 || profile.current_company, profile.degree].filter(Boolean).join("; ") || "See attached CV") });
+    if (progDbRaw || profile.primary_skills) {
+      bullets.push({ label: "Programming & Databases", text: summarizeSkillsList(progDbRaw || profile.primary_skills, 10) });
+    }
+    if (webRaw || toolsRaw) {
+      bullets.push({ label: "Frameworks & Tools", text: summarizeSkillsList([webRaw, toolsRaw].filter(Boolean).join(", "), 8) });
+    } else if (profile.hr_platforms) {
+      bullets.push({ label: "Operations & Tools", text: summarizeSkillsList(profile.hr_platforms, 8) });
+    }
+    bullets.push({ label: "Project & Academic Base", text: sanitizeDashes([profile.experience_1 || (profile.current_title && profile.current_company ? `${profile.current_title} at ${profile.current_company}` : ""), profile.degree].filter(Boolean).join("; ") || "See attached CV") });
   }
 
   const paragraphs = [p1, p2, p3, p4].filter(Boolean);
@@ -610,6 +654,7 @@ function buildTailoredCoverLetterData({ company, role, recipient, companyLocatio
 
   return {
     fullName,
+    role: safeRole,
     location: sanitizeDashes(profile.location || ""),
     phone: sanitizeDashes(profile.phone_full || profile.phone || ""),
     email: sanitizeDashes(profile.email || ""),
@@ -710,147 +755,56 @@ async function handleInsertCl() {
   }
 }
 
+function syncEditsIntoClData(baseData, editedText) {
+  if (!editedText || editedText.trim() === (baseData.plainText || "").trim()) return baseData;
+  const lines = editedText.replace(/\r/g, "").split("\n");
+  const dearIdx = lines.findIndex((l) => /^Dear\s+/i.test(l.trim()));
+  const signIdx = lines.findIndex((l, i) => i > dearIdx && /^Sincerely\s*,?$/i.test(l.trim()));
+  if (dearIdx === -1 || signIdx === -1) return baseData;
+  const salutation = sanitizeDashes(lines[dearIdx].trim());
+  const bodyLines = lines.slice(dearIdx + 1, signIdx);
+  const paragraphs = [];
+  const bullets = [];
+  let cur = [];
+  for (const raw of bodyLines) {
+    const line = sanitizeDashes(raw.trim());
+    if (!line) {
+      if (cur.length) { paragraphs.push(cur.join(" ")); cur = []; }
+      continue;
+    }
+    if (/^-\s+/.test(line)) {
+      if (cur.length) { paragraphs.push(cur.join(" ")); cur = []; }
+      const item = line.replace(/^-\s+/, "");
+      const colon = item.indexOf(":");
+      if (colon > 0 && colon < 45) {
+        bullets.push({ label: item.slice(0, colon).trim(), text: item.slice(colon + 1).trim() });
+      } else {
+        bullets.push({ label: "Highlight", text: item });
+      }
+      continue;
+    }
+    cur.push(line);
+  }
+  if (cur.length) paragraphs.push(cur.join(" "));
+  return { ...baseData, salutation, paragraphs, bullets };
+}
+
 function handleSavePdfCl() {
   if (!lastClData) handleGenerateCl();
   if (!lastClData) return;
-  const d = lastClData;
-  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-
-  const line2Parts = [];
-  if (d.location) line2Parts.push(esc(d.location));
-  if (d.phone) line2Parts.push(esc(d.phone));
-  if (d.email) line2Parts.push(`<a href="mailto:${esc(d.email)}">${esc(d.email)}</a>`);
-
-  const line3Parts = [];
-  if (d.github) line3Parts.push(`GitHub: <a href="${esc(d.github)}">${esc(d.github)}</a>`);
-  if (d.linkedin) line3Parts.push(`LinkedIn: <a href="${esc(d.linkedin)}">${esc(d.linkedin)}</a>`);
-
-  const signLineParts = [];
-  if (d.phone) signLineParts.push(esc(d.phone));
-  if (d.email) signLineParts.push(`<a href="mailto:${esc(d.email)}">${esc(d.email)}</a>`);
-
-  const html = `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8" />
-<title>Cover Letter - ${esc(d.company)} - ${esc(d.fullName)}</title>
-<style>
-  @page { size: A4; margin: 16mm 18mm 14mm 18mm; }
-  * { box-sizing: border-box; }
-  body {
-    font-family: Arial, Helvetica, "Segoe UI", sans-serif;
-    color: #1f2937;
-    font-size: 9.8pt;
-    line-height: 1.44;
-    margin: 0;
-  }
-  .name {
-    font-size: 16.5pt;
-    font-weight: 700;
-    letter-spacing: 0.4px;
-    color: #2c3e50;
-    margin: 0 0 3px 0;
-    text-transform: uppercase;
-  }
-  .contact {
-    font-size: 8.4pt;
-    color: #4b5563;
-    margin: 0 0 2px 0;
-    line-height: 1.38;
-  }
-  .contact a, .sign-contact a {
-    color: #2563eb;
-    text-decoration: none;
-  }
-  .rule {
-    border: none;
-    border-top: 1.25pt solid #2c3e50;
-    margin: 8px 0 18px 0;
-  }
-  .date {
-    margin: 0 0 12px 0;
-    font-size: 9.5pt;
-    color: #1f2937;
-  }
-  .recipient {
-    margin: 0 0 13px 0;
-    font-size: 9.6pt;
-    line-height: 1.42;
-  }
-  .recipient strong { color: #2c3e50; }
-  .subject {
-    margin: 0 0 12px 0;
-    font-size: 9.8pt;
-    font-weight: 700;
-    color: #2c3e50;
-  }
-  p.body-p {
-    margin: 0 0 11px 0;
-    font-size: 9.7pt;
-    line-height: 1.46;
-  }
-  ul.highlights {
-    list-style: none;
-    padding-left: 16px;
-    margin: 4px 0 18px 0;
-  }
-  ul.highlights li {
-    margin: 0 0 5px 0;
-    font-size: 9.4pt;
-    line-height: 1.42;
-    text-indent: -8px;
-  }
-  .sincerely {
-    margin: 0 0 12px 0;
-    font-size: 9.7pt;
-  }
-  .sign-name {
-    margin: 0 0 2px 0;
-    font-size: 9.9pt;
-    font-weight: 700;
-    color: #2c3e50;
-  }
-  .sign-contact {
-    margin: 0;
-    font-size: 8.6pt;
-    color: #4b5563;
-  }
-</style>
-</head><body>
-  <div class="name">${esc(d.fullName)}</div>
-  ${line2Parts.length ? `<div class="contact">${line2Parts.join(" | ")}</div>` : ""}
-  ${line3Parts.length ? `<div class="contact">${line3Parts.join(" | ")}</div>` : ""}
-  <hr class="rule" />
-
-  <div class="date">${esc(d.dateStr)}</div>
-
-  <div class="recipient">
-    <strong>${esc(d.recipient)}</strong><br/>
-    ${esc(d.company)}${d.companyLocation ? `<br/>${esc(d.companyLocation)}` : ""}
-  </div>
-
-  <div class="subject">Subject: ${esc(d.subject)}</div>
-
-  <p class="body-p">${esc(d.salutation)}</p>
-  ${d.paragraphs.map((p) => `<p class="body-p">${esc(p)}</p>`).join("\n  ")}
-
-  ${d.bullets.length ? `<ul class="highlights">
-    ${d.bullets.map((b) => `<li>- ${esc(b.label)}: ${esc(b.text)}</li>`).join("\n    ")}
-  </ul>` : ""}
-
-  <div class="sincerely">Sincerely,</div>
-  <div class="sign-name">${esc(d.fullName)}</div>
-  ${signLineParts.length ? `<div class="sign-contact">${signLineParts.join(" | ")}</div>` : ""}
-
-  <script>window.onload = () => setTimeout(() => window.print(), 180);</script>
-</body></html>`;
-
-  const win = window.open("", "_blank");
-  if (!win) {
-    showClStatus("Popup blocked. Allow popups to save as PDF.", true);
+  const writer = window.JOB_AUTOFILL_PDF_WRITER;
+  if (!writer) {
+    showClStatus("PDF generator script not loaded. Reload the extension.", true);
     return;
   }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
+  try {
+    const editedText = document.getElementById("cl-output").value;
+    const finalData = syncEditsIntoClData(lastClData, editedText);
+    const filename = writer.downloadCoverLetterPdf(finalData);
+    showClStatus(`Downloaded ${filename} to your Downloads folder.`);
+  } catch (err) {
+    showClStatus(`Could not generate PDF: ${err.message || err}`, true);
+  }
 }
 
 document.getElementById("btn-cl-detect").addEventListener("click", detectPageForCl);
