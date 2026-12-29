@@ -235,141 +235,360 @@
     return { text: unescapePdfLiteral(buf), end: i };
   }
 
+  function estimateGlyphWidth(ch, fontSize) {
+    if (!ch) return 0;
+    if (ch === " ") return fontSize * 0.27;
+    if ("ilIj!|.,;:'`".includes(ch)) return fontSize * 0.26;
+    if ("frt()[]{}-/\\\"".includes(ch)) return fontSize * 0.34;
+    if ("mwMW@%&".includes(ch)) return fontSize * 0.8;
+    if (/[A-Z]/.test(ch)) return fontSize * 0.62;
+    return fontSize * 0.5;
+  }
+
+  function estimateTextWidth(text, fontSize) {
+    let w = 0;
+    for (let i = 0; i < text.length; i++) w += estimateGlyphWidth(text[i], fontSize);
+    return w;
+  }
+
+  function mulPdfMatrix(m1, m2) {
+    // PDF row-vector composition: M = M2 * M1
+    const [a1, b1, c1, d1, e1, f1] = m1;
+    const [a2, b2, c2, d2, e2, f2] = m2;
+    return [
+      a2 * a1 + b2 * c1,
+      a2 * b1 + b2 * d1,
+      c2 * a1 + d2 * c1,
+      c2 * b1 + d2 * d1,
+      e2 * a1 + f2 * c1 + e1,
+      e2 * b1 + f2 * d1 + f1,
+    ];
+  }
+
+  function applyPdfMatrix(m, x, y) {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+
   function extractTextFromPdfStream(streamStr, cmaps, activeCmapRef) {
-    // Group text fragments across BT...ET blocks by baseline Y coordinate so
-    // Word / Chrome PDFs that emit one BT...ET per glyph/run stay on the same line.
+    // Walk the full PDF content stream tracking the graphics state matrix stack (q / Q / cm)
+    // and emit positioned text fragments in true PDF page coordinates (higher Y = higher on page).
+    // Works for Chrome/Skia (flipped Y, out-of-order layers, per-glyph Td), ReportLab (q cm wrappers),
+    // Word, Google Docs, and Canva PDFs.
+    const fragments = [];
+    const ctmStack = [];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    let inText = false;
+    let curX = 0;
+    let curY = 0;
+    let lineStartX = 0;
+    let tmScaleY = 1;
+    let tmScaleX = 1;
+    let fontSize = 12;
+    let leading = 14.4;
+    let currentFont = null;
+    let pendingTokens = [];
+    let seg = null;
+    let lastRunWidth = 0;
+    let lastRunChars = 0;
+
+    const scaleX = () => Math.max(0.01, Math.hypot(ctm[0], ctm[1]) * Math.abs(tmScaleX));
+    const effFontSize = () => Math.max(1, fontSize * Math.max(0.01, Math.hypot(ctm[2], ctm[3]) * Math.abs(tmScaleY)));
+
+    const startSeg = (x, y) => {
+      const [px, py] = applyPdfMatrix(ctm, x, y);
+      seg = { x: px, endX: px, y: py, fontSize: effFontSize(), text: "" };
+    };
+    const flushSeg = () => {
+      if (seg && seg.text) {
+        const cleaned = seg.text.replace(/[ \t]+/g, " ");
+        if (cleaned.trim()) {
+          fragments.push({
+            x: seg.x,
+            endX: Math.max(seg.x, seg.endX),
+            y: seg.y,
+            fontSize: seg.fontSize || 10,
+            text: cleaned,
+          });
+        }
+      }
+      seg = null;
+      lastRunWidth = 0;
+      lastRunChars = 0;
+    };
+    const appendRun = (txt, localWidthHint) => {
+      if (!txt) return;
+      if (!seg) startSeg(curX, curY);
+      seg.text += txt;
+      seg.fontSize = Math.max(seg.fontSize, effFontSize());
+      const wLocal = localWidthHint !== undefined ? localWidthHint : estimateTextWidth(txt, fontSize);
+      const [pxEnd] = applyPdfMatrix(ctm, curX + wLocal, curY);
+      lastRunWidth = wLocal;
+      lastRunChars = txt.length;
+      seg.endX = Math.max(seg.endX, pxEnd);
+    };
+
+    let j = 0;
+    const n = streamStr.length;
+    while (j < n) {
+      const ch = streamStr[j];
+      if (/\s/.test(ch)) { j++; continue; }
+      if (ch === "%") {
+        while (j < n && streamStr[j] !== "\n" && streamStr[j] !== "\r") j++;
+        continue;
+      }
+      if (ch === "(") {
+        const lit = parseLiteralAt(streamStr, j);
+        if (inText) pendingTokens.push({ kind: "str", val: lit.text });
+        j = lit.end;
+        continue;
+      }
+      if (ch === "<" && streamStr[j + 1] !== "<") {
+        const endHex = streamStr.indexOf(">", j + 1);
+        if (endHex === -1) break;
+        if (inText) pendingTokens.push({ kind: "hex", val: streamStr.slice(j + 1, endHex) });
+        j = endHex + 1;
+        continue;
+      }
+      if (ch === "<" && streamStr[j + 1] === "<") {
+        // Inline dict skip
+        let depth = 1;
+        j += 2;
+        while (j < n && depth > 0) {
+          if (streamStr[j] === "<" && streamStr[j + 1] === "<") { depth++; j += 2; }
+          else if (streamStr[j] === ">" && streamStr[j + 1] === ">") { depth--; j += 2; }
+          else j++;
+        }
+        continue;
+      }
+      if (ch === "[") {
+        let k = j + 1;
+        const arr = [];
+        while (k < n && streamStr[k] !== "]") {
+          if (/\s/.test(streamStr[k])) { k++; continue; }
+          if (streamStr[k] === "(") {
+            const lit = parseLiteralAt(streamStr, k);
+            if (inText) arr.push({ kind: "str", val: lit.text });
+            k = lit.end;
+          } else if (streamStr[k] === "<") {
+            const endH = streamStr.indexOf(">", k + 1);
+            if (endH === -1) break;
+            if (inText) arr.push({ kind: "hex", val: streamStr.slice(k + 1, endH) });
+            k = endH + 1;
+          } else {
+            let num = "";
+            while (k < n && /[\d.\-+]/.test(streamStr[k])) num += streamStr[k++];
+            if (num) { if (inText) arr.push({ kind: "num", val: parseFloat(num) }); }
+            else k++;
+          }
+        }
+        if (inText) pendingTokens.push({ kind: "arr", val: arr });
+        j = k + 1;
+        continue;
+      }
+      if (ch === "/") {
+        let name = "";
+        j++;
+        while (j < n && !/[\s()<>[\]{}/%]/.test(streamStr[j])) name += streamStr[j++];
+        if (inText) pendingTokens.push({ kind: "name", val: name });
+        continue;
+      }
+      let word = "";
+      while (j < n && !/[\s()<>[\]{}/%]/.test(streamStr[j])) word += streamStr[j++];
+      if (!word) { j++; continue; }
+
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+        pendingTokens.push({ kind: "num", val: parseFloat(word) });
+        continue;
+      }
+
+      if (word === "q") {
+        ctmStack.push(ctm.slice());
+        pendingTokens = [];
+      } else if (word === "Q") {
+        if (inText) flushSeg();
+        if (ctmStack.length) ctm = ctmStack.pop();
+        pendingTokens = [];
+      } else if (word === "cm") {
+        const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
+        if (nums.length >= 6) {
+          ctm = mulPdfMatrix(ctm, nums.slice(-6));
+        }
+        pendingTokens = [];
+      } else if (word === "BT") {
+        inText = true;
+        curX = 0;
+        curY = 0;
+        lineStartX = 0;
+        tmScaleX = 1;
+        tmScaleY = 1;
+        seg = null;
+        pendingTokens = [];
+      } else if (word === "ET") {
+        flushSeg();
+        inText = false;
+        pendingTokens = [];
+      } else if (!inText) {
+        pendingTokens = [];
+      } else if (word === "Tf") {
+        const fontTok = [...pendingTokens].reverse().find((x) => x.kind === "name");
+        const sizeTok = [...pendingTokens].reverse().find((x) => x.kind === "num");
+        if (fontTok) currentFont = fontTok.val;
+        if (sizeTok && Math.abs(sizeTok.val) > 0) fontSize = Math.abs(sizeTok.val);
+        pendingTokens = [];
+      } else if (word === "TL") {
+        const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
+        if (nums.length >= 1) leading = nums[nums.length - 1];
+        pendingTokens = [];
+      } else if (word === "Tm") {
+        const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
+        if (nums.length >= 6) {
+          flushSeg();
+          const m6 = nums.slice(-6);
+          tmScaleX = m6[0] || 1;
+          tmScaleY = m6[3] || 1;
+          curX = m6[4];
+          curY = m6[5];
+          lineStartX = curX;
+          startSeg(curX, curY);
+        }
+        pendingTokens = [];
+      } else if (word === "Td" || word === "TD") {
+        const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
+        if (nums.length >= 2) {
+          const tx = nums[nums.length - 2];
+          const ty = nums[nums.length - 1];
+          if (word === "TD") leading = -ty;
+          if (Math.abs(ty) > Math.max(2.5, fontSize * 0.25)) {
+            flushSeg();
+            curX = lineStartX + tx;
+            curY += ty;
+            lineStartX = curX;
+            startSeg(curX, curY);
+          } else {
+            // On same baseline: Chrome/Skia emits `advanceWidth 0 Td <xx> Tj` per glyph.
+            // Only split into a new fragment when tx clearly exceeds the previous run width.
+            const isBigJump = lastRunChars <= 1
+              ? tx > fontSize * 1.25
+              : tx > Math.max(lastRunWidth + fontSize * 0.25, fontSize * 1.25);
+            if (seg && seg.text && isBigJump) {
+              const [pxEnd] = applyPdfMatrix(ctm, curX + lastRunWidth, curY);
+              seg.endX = Math.max(seg.endX, pxEnd);
+              flushSeg();
+              curX += tx;
+              startSeg(curX, curY);
+            } else {
+              curX += tx;
+              const [pxCur] = applyPdfMatrix(ctm, curX, curY);
+              if (seg) seg.endX = Math.max(seg.endX, pxCur);
+            }
+          }
+        }
+        pendingTokens = [];
+      } else if (word === "T*") {
+        flushSeg();
+        curX = lineStartX;
+        curY -= leading;
+        startSeg(curX, curY);
+        pendingTokens = [];
+      } else if (word === "Tj" || word === "'" || word === '"') {
+        if (word === "'" || word === '"') {
+          flushSeg();
+          curX = lineStartX;
+          curY -= leading;
+          startSeg(curX, curY);
+        }
+        const last = pendingTokens[pendingTokens.length - 1];
+        const cmap = (currentFont && activeCmapRef[currentFont]) || cmaps.merged;
+        let txt = "";
+        if (last?.kind === "str") txt = last.val;
+        else if (last?.kind === "hex") txt = decodePdfHex(last.val, cmap);
+        appendRun(txt);
+        pendingTokens = [];
+      } else if (word === "TJ") {
+        const last = pendingTokens[pendingTokens.length - 1];
+        const cmap = (currentFont && activeCmapRef[currentFont]) || cmaps.merged;
+        if (last?.kind === "arr") {
+          let txt = "";
+          let extraW = 0;
+          for (const item of last.val) {
+            if (item.kind === "str") txt += item.val;
+            else if (item.kind === "hex") txt += decodePdfHex(item.val, cmap);
+            else if (item.kind === "num") {
+              if (item.val < -140) txt += " ";
+              extraW += (-item.val / 1000) * fontSize;
+            }
+          }
+          appendRun(txt, estimateTextWidth(txt, fontSize) + Math.max(0, extraW));
+        }
+        pendingTokens = [];
+      } else {
+        pendingTokens = [];
+      }
+    }
+    flushSeg();
+    void scaleX;
+
+    if (!fragments.length) return "";
+
+    // Group into baseline rows sorted top-to-bottom (higher PDF page Y first)
+    fragments.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+    const rows = [];
+    for (const f of fragments) {
+      const lastRow = rows[rows.length - 1];
+      const tol = lastRow ? Math.max(2.6, Math.min(lastRow.fontSize, f.fontSize) * 0.35) : 2.6;
+      if (lastRow && Math.abs(f.y - lastRow.y) <= tol) {
+        lastRow.items.push(f);
+        lastRow.fontSize = Math.max(lastRow.fontSize, f.fontSize);
+      } else {
+        rows.push({ y: f.y, fontSize: f.fontSize, items: [f] });
+      }
+    }
+
+    // Reconstruct each row left-to-right with gap-aware spacing
     const out = [];
-    let curLine = "";
-    let lastY = null;
-    const flush = () => {
-      const cleaned = curLine
+    for (const row of rows) {
+      row.items.sort((a, b) => a.x - b.x);
+      let line = "";
+      let prevEndX = null;
+      let prevFontSize = row.fontSize;
+      for (const item of row.items) {
+        const piece = item.text;
+        if (!piece) continue;
+        if (!line) {
+          line = piece;
+        } else {
+          const gap = item.x - prevEndX;
+          const minFs = Math.min(prevFontSize, item.fontSize);
+          const alreadySpaced = /\s$/.test(line) || /^\s/.test(piece);
+          const trimmedPiece = piece.trim();
+          const isPunct = /^[,.:;!?)]/.test(trimmedPiece);
+          const needsSpace = !alreadySpaced && (
+            gap > Math.max(1.2, minFs * (isPunct ? 0.38 : 0.14)) ||
+            (!isPunct && gap > 0.4 && /[A-Za-z0-9\])]$/.test(line.trim()) && /^[(\[]/.test(trimmedPiece))
+          );
+          line += (needsSpace ? " " : "") + piece;
+        }
+        prevEndX = Math.max(prevEndX ?? item.endX, item.endX);
+        prevFontSize = item.fontSize;
+      }
+      const cleaned = line
         .replace(/[ \t]+/g, " ")
         .replace(/\s+([,.:;!?])/g, "$1")
         .trim();
       if (cleaned) out.push(cleaned);
-      curLine = "";
-    };
-
-    const btBlocks = streamStr.match(/BT[\s\S]*?ET/g) || [];
-    for (const block of btBlocks) {
-      let j = 0;
-      let curX = 0;
-      let curY = lastY;
-      let currentFont = null;
-      let pendingTokens = [];
-
-      while (j < block.length) {
-        const ch = block[j];
-        if (/\s/.test(ch)) { j++; continue; }
-
-        if (ch === "(") {
-          const lit = parseLiteralAt(block, j);
-          pendingTokens.push({ kind: "str", val: lit.text });
-          j = lit.end;
-          continue;
-        }
-        if (ch === "<" && block[j + 1] !== "<") {
-          const endHex = block.indexOf(">", j + 1);
-          if (endHex === -1) break;
-          pendingTokens.push({ kind: "hex", val: block.slice(j + 1, endHex) });
-          j = endHex + 1;
-          continue;
-        }
-        if (ch === "[") {
-          let k = j + 1;
-          const arr = [];
-          while (k < block.length && block[k] !== "]") {
-            if (/\s/.test(block[k])) { k++; continue; }
-            if (block[k] === "(") {
-              const lit = parseLiteralAt(block, k);
-              arr.push({ kind: "str", val: lit.text });
-              k = lit.end;
-            } else if (block[k] === "<") {
-              const endH = block.indexOf(">", k + 1);
-              if (endH === -1) break;
-              arr.push({ kind: "hex", val: block.slice(k + 1, endH) });
-              k = endH + 1;
-            } else {
-              let num = "";
-              while (k < block.length && /[\d.\-+]/.test(block[k])) num += block[k++];
-              if (num) arr.push({ kind: "num", val: parseFloat(num) });
-              else k++;
-            }
-          }
-          pendingTokens.push({ kind: "arr", val: arr });
-          j = k + 1;
-          continue;
-        }
-        if (ch === "/") {
-          let name = "";
-          j++;
-          while (j < block.length && !/[\s()<>[\]{}/%]/.test(block[j])) name += block[j++];
-          pendingTokens.push({ kind: "name", val: name });
-          continue;
-        }
-        let word = "";
-        while (j < block.length && !/[\s()<>[\]{}/%]/.test(block[j])) word += block[j++];
-        if (!word) { j++; continue; }
-
-        if (word === "Tf") {
-          const fontTok = [...pendingTokens].reverse().find((x) => x.kind === "name");
-          if (fontTok) currentFont = fontTok.val;
-          pendingTokens = [];
-        } else if (word === "Tm") {
-          const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
-          if (nums.length >= 6) {
-            const x = nums[4];
-            const y = nums[5];
-            if (lastY !== null && Math.abs(y - lastY) > 3.2) flush();
-            else if (lastY !== null && x < curX - 40) flush();
-            curX = x;
-            curY = y;
-            lastY = y;
-          }
-          pendingTokens = [];
-        } else if (word === "Td" || word === "TD") {
-          const nums = pendingTokens.filter((x) => x.kind === "num").map((x) => x.val);
-          if (nums.length >= 2) {
-            const tx = nums[0];
-            const ty = nums[1];
-            if (Math.abs(ty) > 3.2) flush();
-            else if (tx > 18 && curLine && !curLine.endsWith(" ")) curLine += " ";
-            curX += tx;
-            if (curY !== null) curY += ty;
-            else curY = ty;
-            lastY = curY;
-          }
-          pendingTokens = [];
-        } else if (word === "T*") {
-          flush();
-          pendingTokens = [];
-        } else if (word === "Tj" || word === "'" || word === '"') {
-          if (word === "'" || word === '"') flush();
-          const last = pendingTokens[pendingTokens.length - 1];
-          const cmap = (currentFont && activeCmapRef[currentFont]) || cmaps.merged;
-          if (last?.kind === "str") curLine += last.val;
-          else if (last?.kind === "hex") curLine += decodePdfHex(last.val, cmap);
-          pendingTokens = [];
-        } else if (word === "TJ") {
-          const last = pendingTokens[pendingTokens.length - 1];
-          const cmap = (currentFont && activeCmapRef[currentFont]) || cmaps.merged;
-          if (last?.kind === "arr") {
-            for (const item of last.val) {
-              if (item.kind === "str") curLine += item.val;
-              else if (item.kind === "hex") curLine += decodePdfHex(item.val, cmap);
-              else if (item.kind === "num" && item.val < -140) curLine += " ";
-            }
-          }
-          pendingTokens = [];
-        } else if (/^[\d.\-+]+$/.test(word)) {
-          pendingTokens.push({ kind: "num", val: parseFloat(word) });
-        } else {
-          pendingTokens = [];
-        }
-      }
     }
-    flush();
     return out.join("\n");
+  }
+
+  function detectStreamFlippedY(streamStr) {
+    // Chrome/Skia/WeasyPrint PDFs start page streams with `sx 0 0 -sy tx ty cm`
+    const head = streamStr.slice(0, 600);
+    const cmRe = /([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm/g;
+    let m;
+    while ((m = cmRe.exec(head)) !== null) {
+      if (parseFloat(m[4]) < 0) return true;
+    }
+    return false;
   }
 
   async function extractPdfText(arrayBuffer) {
@@ -378,11 +597,13 @@
 
     // Build map of object_id -> decompressed stream string
     const streamsByObj = new Map();
+    const objBodies = new Map();
     const objRe = /(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g;
     let m;
     while ((m = objRe.exec(rawStr)) !== null) {
       const objId = m[1];
       const body = m[2];
+      objBodies.set(objId, body);
       const streamIdx = body.indexOf("stream");
       if (streamIdx === -1) continue;
       const dict = body.slice(0, streamIdx);
@@ -421,10 +642,9 @@
 
     // Map Font object -> ToUnicode CMap
     const fontToCmap = {};
-    const fontObjRe = /(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g;
-    while ((m = fontObjRe.exec(rawStr)) !== null) {
-      const tu = m[2].match(/\/ToUnicode\s+(\d+)\s+0\s+R/);
-      if (tu && cmapsByObj.has(tu[1])) fontToCmap[m[1]] = cmapsByObj.get(tu[1]);
+    for (const [objId, body] of objBodies.entries()) {
+      const tu = body.match(/\/ToUnicode\s+(\d+)\s+0\s+R/);
+      if (tu && cmapsByObj.has(tu[1])) fontToCmap[objId] = cmapsByObj.get(tu[1]);
     }
 
     // Map Font resource names (e.g., F1) -> ToUnicode CMap when present
@@ -434,10 +654,32 @@
       if (fontToCmap[m[2]]) fontNameToCmap[m[1]] = fontToCmap[m[2]];
     }
 
+    // Order content streams by /Type /Page /Contents order when available
+    const orderedIds = [];
+    const seenIds = new Set();
+    for (const body of objBodies.values()) {
+      if (!/\/Type\s*\/Page\b(?!s)/.test(body)) continue;
+      const single = body.match(/\/Contents\s+(\d+)\s+0\s+R/);
+      const arr = body.match(/\/Contents\s*\[([^\]]+)\]/);
+      const ids = single
+        ? [single[1]]
+        : (arr ? [...arr[1].matchAll(/(\d+)\s+0\s+R/g)].map((x) => x[1]) : []);
+      for (const id of ids) {
+        if (!seenIds.has(id) && streamsByObj.has(id)) {
+          orderedIds.push(id);
+          seenIds.add(id);
+        }
+      }
+    }
+    for (const id of streamsByObj.keys()) {
+      if (!seenIds.has(id)) orderedIds.push(id);
+    }
+
     const cmaps = { merged: mergedCmap };
     const chunks = [];
-    for (const obj of streamsByObj.values()) {
-      if (/BT[\s\S]*?ET/.test(obj.text) && !/beginbfchar|beginbfrange/.test(obj.text)) {
+    for (const id of orderedIds) {
+      const obj = streamsByObj.get(id);
+      if (obj && /BT[\s\S]*?ET/.test(obj.text) && !/beginbfchar|beginbfrange/.test(obj.text)) {
         const extracted = extractTextFromPdfStream(obj.text, cmaps, fontNameToCmap);
         if (extracted.trim()) chunks.push(extracted);
       }
@@ -491,36 +733,60 @@
     return String(s || "")
       .replace(/\u2014/g, " - ")
       .replace(/\u2013/g, "-")
-      .replace(/[\u2756\u25cf\u2022\uf0b7\u25aa]/g, " ")
+      .replace(/[\x7f\u2756\u25cf\u2022\uf0b7\u25aa]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
   }
 
+  function truncateClean(s, maxLen) {
+    const str = String(s || "").trim();
+    if (str.length <= maxLen) return str;
+    const sliced = str.slice(0, maxLen);
+    const lastBreak = Math.max(sliced.lastIndexOf(". "), sliced.lastIndexOf("; "), sliced.lastIndexOf(" "));
+    const cut = lastBreak > maxLen * 0.6 ? sliced.slice(0, lastBreak) : sliced;
+    return cut.replace(/[\s,\-;:|]+$/, "").trim();
+  }
+
+  function collapseSpacedLetters(line) {
+    const trimmed = String(line || "").trim();
+    const tokens = trimmed.split(/\s+/);
+    if (tokens.length >= 5 && tokens.every((t) => /^[A-Za-z]$/.test(t))) {
+      // Preserve explicit 2+ space word gaps if present
+      if (/\s{2,}/.test(trimmed)) {
+        return trimmed.split(/\s{2,}/).map((grp) => grp.replace(/\s+/g, "")).join(" ");
+      }
+      return tokens.join("");
+    }
+    return trimmed;
+  }
+
   function splitSections(rawText) {
     const lines = rawText.split("\n").map((l) => l.trim()).filter(Boolean);
-    const headingRe = /^(skills?|technical skills?|core skills?|experience|work experience|internships?|education|projects?|technical projects?|academic projects?|research and academic projects?|research projects?|extracurricular(?: activities)?|activities|achievements?|certifications?|summary|profile|about)\s*:?$/i;
+    const headingRe = /^(?:(?:technical|core|key|hard|soft)\s+)?skills?(?:\s*(?:&|and)\s*tools)?$|^competencies$|^(?:work|professional)\s+experience$|^experience$|^employment(?:\s+history)?$|^internships?$|^(?:academic\s+)?background$|^academics?$|^education$|^(?:technical|key|personal|selected|academic)\s+projects?$|^research\s+(?:and|&)\s+academic\s+projects?$|^research\s+projects?$|^projects?$|^extracurricular(?:\s+activities)?$|^activities$|^leadership$|^achievements?$|^honors?(?:\s*(?:&|and)\s*awards?)?$|^awards?$|^(?:licenses?\s*(?:&|and)\s*)?certifications?$|^courses?$|^(?:professional|career|executive|profile)\s+summary$|^summary$|^profile$|^(?:career\s+)?objective$|^about(?:\s+me)?$/i;
     const sections = { header: [] };
     let current = "header";
     for (const line of lines) {
-      const cleaned = cleanText(line);
-      if (cleaned.length <= 42 && headingRe.test(cleaned)) {
+      const cleaned = cleanText(line).replace(/:\s*$/, "").trim();
+      if (cleaned.length <= 46 && headingRe.test(cleaned)) {
         const low = cleaned.toLowerCase();
-        if (/skill/.test(low)) current = "skills";
-        else if (/experience|internship/.test(low)) current = "experience";
-        else if (/education/.test(low)) current = "education";
+        if (/skill|competenc/.test(low)) current = "skills";
+        else if (/experience|employment|internship/.test(low)) current = "experience";
+        else if (/education|academic/.test(low) && !/project/.test(low)) current = "education";
         else if (/research/.test(low)) current = "research_projects";
         else if (/project/.test(low)) current = "technical_projects";
-        else if (/extracurricular|activities|achievement/.test(low)) current = "extracurriculars";
-        else if (/certification/.test(low)) current = "certifications";
-        else if (/summary|profile|about/.test(low)) current = "summary";
+        else if (/extracurricular|activities|achievement|leadership|honor|award/.test(low)) current = "extracurriculars";
+        else if (/certification|course/.test(low)) current = "certifications";
+        else if (/summary|profile|objective|about/.test(low)) current = "summary";
         if (!sections[current]) sections[current] = [];
         continue;
       }
       if (!sections[current]) sections[current] = [];
-      sections[current].push(cleaned);
+      sections[current].push(cleanText(line));
     }
     return sections;
   }
+
+  const NON_NAME_WORDS_RE = /\b(summary|professional|objective|career|executive|profile|skills?|competencies|education|academics?|experience|employment|internships?|projects?|contact|about|resume|curriculum|vitae|cv|achievements?|certifications?|extracurricular|activities|leadership|technical|research|references|declaration|languages?|interests?|hobbies|kolkata|mumbai|delhi|bengaluru|bangalore|hyderabad|chennai|pune|india|west bengal|maharashtra|karnataka|developer|engineer|analyst|manager|designer|intern|recruiter)\b/i;
 
   function parseCvText(rawText) {
     const text = rawText.replace(/\r/g, "");
@@ -550,9 +816,12 @@
     );
     if (otherUrls.length) out.portfolio = otherUrls[0];
 
-    // Name (first clean line in top 5 lines with 2-4 alpha words, no contact info)
-    for (const line of lines.slice(0, 6)) {
-      if (/@|http|\d{5}|resume|curriculum|vitae/i.test(line)) continue;
+    // Name (search header lines first, never accept section headings or contact info)
+    const nameCandidates = sections.header.length ? sections.header.slice(0, 6) : lines.slice(0, 6);
+    for (const rawLine of nameCandidates) {
+      const line = collapseSpacedLetters(rawLine);
+      if (/@|http|\d{5}|[|,;:]/.test(line)) continue;
+      if (NON_NAME_WORDS_RE.test(line)) continue;
       const words = line.split(/\s+/).filter(Boolean);
       if (words.length >= 2 && words.length <= 4 && words.every((w) => /^[A-Za-z][A-Za-z.'\-]*$/.test(w))) {
         const titled = words.map((w) => w === w.toUpperCase() ? w[0] + w.slice(1).toLowerCase() : w).join(" ");
@@ -599,6 +868,7 @@
     if (gradMatch2) years.push(...gradMatch2.map((y) => 2000 + Number(y.replace(/\D/g, ""))));
     if (years.length) out.graduation_year = String(Math.max(...years));
 
+    const DATE_RANGE_RE = /\(?\s*((?:[A-Za-z]{3,9}\s*[’'`]?\s*\d{2,4}|\d{4})\s*-\s*(?:[A-Za-z]{3,9}\s*[’'`]?\s*\d{2,4}|\d{4}|Present|Current))\s*\)?/i;
     for (const line of eduLines) {
       if (/\b(xii|12th|hsc|higher secondary)\b/i.test(line)) {
         out.class_12 = line;
@@ -608,43 +878,91 @@
         out.class_10 = line;
         const pct = line.match(/(\d{2,3}(?:\.\d+)?)\s*%/);
         if (pct) out.class_10_percent = `${pct[1]}%`;
-      } else if (!out.degree && /(engineering|b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc|bca|mca|m\.?\s*tech|mba|b\.?\s*com|b\.?\s*a\.?|computer science|information technology)/i.test(line)) {
-        out.degree = line;
-        const parts = line.split(/[|,]/).map((s) => s.trim());
+      } else if (!out.degree && /(engineering|b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc|bca|mca|m\.?\s*tech|mba|b\.?\s*com|b\.?\s*a\.?|computer science|information technology|machine learning)/i.test(line)) {
+        const parts = line.split("|").map((s) => s.trim()).filter(Boolean);
+        out.degree = (parts[0] || line).replace(/\s*-\s*CGPA.*$/i, "").trim();
+        const durMatch = line.match(DATE_RANGE_RE);
+        if (durMatch) out.education_duration = durMatch[1].replace(/\s+/g, " ").trim();
         const uniPart = parts.find((p) => /university|institute|college|school/i.test(p));
-        if (uniPart) out.university = uniPart;
+        if (uniPart) {
+          out.university = uniPart
+            .replace(/\s*CGPA\s*:?\s*\d+(?:\.\d+)?\+?/i, "")
+            .replace(DATE_RANGE_RE, "")
+            .replace(/\s*[-|]\s*$/, "")
+            .trim();
+        }
       }
     }
 
-    // Skills
+    // Skills (supports multi-word category labels up to 55 chars, wrapped continuation lines, and deduplicates cleanly)
     const skillLines = sections.skills || [];
-    const allSkillVals = [];
+    const skillGroups = [];
+    let lastSkillField = null;
+    let lastGroup = null;
+    const joinWrapped = (prev, next) => {
+      const p = String(prev || "").trim();
+      const nx = String(next || "").trim();
+      if (!p) return nx;
+      if (!nx) return p;
+      return /,\s*$/.test(p) ? `${p} ${nx}` : `${p} ${nx}`;
+    };
+    const appendSkill = (field, rawLine) => {
+      const lineClean = rawLine.replace(/\.\s*$/, "").trim();
+      if (!lineClean) return;
+      if (!out[field]) out[field] = lineClean;
+      else if (!out[field].toLowerCase().includes(lineClean.replace(/,\s*$/, "").toLowerCase())) {
+        out[field] = joinWrapped(out[field], lineClean);
+      }
+    };
     for (const line of skillLines) {
-      const m = line.match(/^([^:]{2,35}):\s*(.+)$/);
+      const m = line.match(/^([^:]{2,55}):\s*(.+)$/);
       if (m) {
         const lbl = m[1].toLowerCase();
-        const val = m[2].replace(/\.$/, "").trim();
-        allSkillVals.push(val);
-        if (/^languages?$/.test(lbl)) out.languages_programming = val;
-        else if (/web|frontend|backend|framework/.test(lbl)) out.web_skills = val;
-        else if (/database|sql|connectivity/.test(lbl)) out.databases = val;
-        else if (/research|focus|domain/.test(lbl)) out.research_focus = val;
-        else if (/tool|platform/.test(lbl)) out.tools_platforms = val;
-        else if (/hr|recruit|ops|operation/.test(lbl)) out.hr_platforms = val;
+        const val = m[2].replace(/\.\s*$/, "").trim();
+        lastGroup = val;
+        skillGroups.push(lastGroup);
+        if (/\b(languages?|programming|scripting)\b/.test(lbl)) lastSkillField = "languages_programming";
+        else if (/\b(web|frontend|backend|framework)\b/.test(lbl)) lastSkillField = "web_skills";
+        else if (/\b(databases?|sql|connectivity)\b/.test(lbl)) lastSkillField = "databases";
+        else if (/\b(research|focus|domain|idp|ai|ocr)\b/.test(lbl)) lastSkillField = "research_focus";
+        else if (/\b(rpa|automation|tools?|platforms?|devops|cloud)\b/.test(lbl)) lastSkillField = "tools_platforms";
+        else if (/\b(hr|recruit|ops|operation)\b/.test(lbl)) lastSkillField = "hr_platforms";
+        else lastSkillField = null;
+        if (lastSkillField) appendSkill(lastSkillField, val);
       } else {
-        allSkillVals.push(line);
+        const val = line.replace(/\.\s*$/, "").trim();
+        if (skillGroups.length) {
+          skillGroups[skillGroups.length - 1] = joinWrapped(skillGroups[skillGroups.length - 1], val);
+        } else {
+          skillGroups.push(val);
+        }
+        if (lastSkillField) appendSkill(lastSkillField, val);
       }
     }
-    if (allSkillVals.length) {
-      const flat = allSkillVals.join(", ").replace(/,\s*,/g, ",").replace(/\.$/, "");
-      out.all_skills = flat;
-      out.primary_skills = flat.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 7).join(", ");
+    for (const key of ["languages_programming", "web_skills", "databases", "research_focus", "tools_platforms", "hr_platforms"]) {
+      if (out[key]) out[key] = out[key].replace(/[.,]\s*$/, "").replace(/\s+,/g, ",").replace(/\s+/g, " ").trim();
+    }
+    if (skillGroups.length) {
+      const seen = new Set();
+      const deduped = [];
+      for (const grp of skillGroups) {
+        for (const rawItem of grp.split(",")) {
+          const item = rawItem.replace(/[.,]\s*$/, "").replace(/\s+/g, " ").trim();
+          const key = item.toLowerCase();
+          if (item && !seen.has(key)) {
+            seen.add(key);
+            deduped.push(item);
+          }
+        }
+      }
+      out.all_skills = deduped.join(", ");
+      out.primary_skills = deduped.slice(0, 7).join(", ");
     }
 
     // Experience summary & current company/title
     const expLines = sections.experience || [];
     if (expLines.length) {
-      out.experience_summary = expLines.join(" ").slice(0, 1200);
+      out.experience_summary = truncateClean(expLines.join(" ").replace(/\s+/g, " ").trim(), 1200);
       // Parse entries containing `|` and date/Present
       const entryLines = expLines.filter((l) => /\|/.test(l) && /(20\d{2}|present|current)/i.test(l));
       const pick = entryLines.find((l) => /present|current/i.test(l)) || entryLines[0];
@@ -652,30 +970,39 @@
         const parts = pick.split("|").map((s) => s.trim());
         if (parts[0]) out.current_title = parts[0];
         if (parts[1]) {
-          out.current_company = parts[1].replace(/\([^)]*\)/g, "").trim();
-          const dur = pick.match(/\(([^)]*(?:20\d{2}|present)[^)]*)\)/i);
-          if (dur) out.current_duration = dur[1].trim();
+          const dur = pick.match(DATE_RANGE_RE);
+          if (dur) out.current_duration = dur[1].replace(/\s+/g, " ").trim();
+          out.current_company = parts[1]
+            .replace(DATE_RANGE_RE, "")
+            .replace(/\s*[-|]\s*$/, "")
+            .replace(/\s+/g, " ")
+            .trim();
         }
       }
-      if (entryLines[0]) out.experience_1 = entryLines[0];
-      if (entryLines[1]) out.experience_2 = entryLines[1];
+      if (entryLines[0]) out.experience_1 = entryLines[0].replace(/(\S)\(/g, "$1 (").replace(/\s+/g, " ").trim();
+      if (entryLines[1]) out.experience_2 = entryLines[1].replace(/(\S)\(/g, "$1 (").replace(/\s+/g, " ").trim();
     }
 
-    // HR platforms mentioned anywhere in CV
+    // HR platforms mentioned in Skills, Experience, or Summary only (avoid false positives from software project descriptions)
     if (!out.hr_platforms) {
+      const hrScope = [
+        ...(sections.skills || []),
+        ...(sections.experience || []),
+        ...(sections.summary || []),
+      ].join(" ");
       const hrTools = ["Zoho Recruit", "Beeline", "SAP Fieldglass", "Workday", "Keka", "Greenhouse", "Lever", "SmartRecruiters", "Darwinbox", "BambooHR", "Naukri"]
-        .filter((tool) => new RegExp(`\\b${tool.replace(/\s+/g, "\\s+")}\\b`, "i").test(text));
+        .filter((tool) => new RegExp(`\\b${tool.replace(/\s+/g, "\\s+")}\\b`, "i").test(hrScope));
       if (hrTools.length) out.hr_platforms = hrTools.join(", ");
     }
 
     // Projects & Extracurriculars
-    if (sections.research_projects?.length) out.research_projects = sections.research_projects.join(" ").slice(0, 900);
-    if (sections.technical_projects?.length) out.technical_projects = sections.technical_projects.join(" ").slice(0, 900);
-    if (sections.extracurriculars?.length) out.extracurriculars = sections.extracurriculars.join(" ").slice(0, 500);
+    if (sections.research_projects?.length) out.research_projects = truncateClean(sections.research_projects.join(" ").replace(/\s+/g, " ").trim(), 1000);
+    if (sections.technical_projects?.length) out.technical_projects = truncateClean(sections.technical_projects.join(" ").replace(/\s+/g, " ").trim(), 1200);
+    if (sections.extracurriculars?.length) out.extracurriculars = truncateClean(sections.extracurriculars.join(" ").replace(/\s+/g, " ").trim(), 600);
 
-    // Auto-build short bio
+    // Auto-build short bio (prefer actual summary/objective section)
     if (sections.summary?.length) {
-      out.short_bio = sections.summary.join(" ").slice(0, 450);
+      out.short_bio = truncateClean(sections.summary.join(" ").replace(/\s+/g, " ").trim(), 600);
     } else if (out.full_name || out.degree) {
       const bioParts = [];
       if (out.degree) bioParts.push(`Background in ${out.degree}`);
