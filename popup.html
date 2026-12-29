@@ -72,10 +72,6 @@
     </section>
 
     <section id="tab-cl" class="panel">
-      <div id="empty-profile-banner" class="status-box err-box hidden">
-        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
-      </div>
-
       <div class="actions">
         <button id="btn-cl-detect" class="btn secondary" type="button">Auto-detect Page</button>
         <button id="btn-cl-gen" class="btn primary" type="button">Generate Letter</button>
@@ -122,14 +118,10 @@
           <label>Tailored Cover Letter (zero em/en dashes, verified CV facts)</label>
           <textarea id="cl-output" class="cl-output"></textarea>
         </div>
-        <div id="empty-profile-banner" class="status-box err-box hidden">
-        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
-      </div>
-
-      <div class="actions">
+        <div class="actions">
           <button id="btn-cl-copy" class="btn secondary" type="button">Copy</button>
-          <button id="btn-cl-insert" class="btn primary" type="button">Insert in Form</button>
-          <button id="btn-cl-pdf" class="btn ghost" type="button">Save PDF</button>
+          <button id="btn-cl-insert" class="btn secondary" type="button">Insert in Form</button>
+          <button id="btn-cl-pdf" class="btn primary" type="button">Download PDF</button>
         </div>
       </div>
     </section>
@@ -167,10 +159,6 @@
         </div>
       </div>
 
-      <div id="empty-profile-banner" class="status-box err-box hidden">
-        No CV loaded yet. Open the <strong>Profile</strong> tab and click <strong>Upload CV</strong> (PDF / DOCX / TXT) to extract your details automatically.
-      </div>
-
       <div class="actions">
         <button id="btn-save-profile" class="btn primary" type="button">Save Profile</button>
         <button id="btn-reset-profile" class="btn ghost" type="button">Reset Defaults</button>
@@ -181,6 +169,7 @@
 
   <script src="profile.js"></script>
   <script src="cv_parser.js"></script>
+  <script src="pdf_writer.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
